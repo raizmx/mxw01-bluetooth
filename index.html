@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Impresora MXW01 (Bluetooth)</title>
+<script src="qrcode.js"></script>
+<style>
+  body { font-family: sans-serif; max-width: 480px; margin: 1em auto; padding: 0 1em; }
+  h1 { font-size: 1.3em; }
+  h2 { font-size: 1.05em; margin-top: 1.5em; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 1em; }
+  th, td { padding: 6px; text-align: left; }
+  select, input[type=number], input[type=text], input[type=file] {
+    width: 100%; padding: 10px; box-sizing: border-box; font-size: 1em; margin-bottom: 0.5em;
+  }
+  button { padding: 14px 16px; margin: 4px 0; cursor: pointer; width: 100%; font-size: 1em; }
+  #estado { margin-top: 1em; font-weight: bold; }
+  .ok { color: green; }
+  .err { color: red; }
+  .quitar { background: #eee; border: 1px solid #ccc; width: auto; }
+  .nota { font-size: 0.85em; color: #666; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 1em; }
+  .tabs button { background: #eee; border: 1px solid #ccc; color: #333; }
+  .tabs button.activo { background: #2a7; color: white; border: none; }
+  .seccion { display: none; }
+  .seccion.activa { display: block; }
+  canvas { border: 1px solid #ccc; max-width: 100%; margin-top: 1em; }
+</style>
+</head>
+<body>
+  <h1>Impresora MXW01 (Bluetooth)</h1>
+
+  <button id="btnConectar" onclick="conectar()">Conectar impresora</button>
+  <div id="estado" class="nota">No conectado</div>
+
+  <div class="tabs">
+    <button id="tabRemision" class="activo" onclick="mostrarTab('remision')">Remision</button>
+    <button id="tabEtiqueta" onclick="mostrarTab('etiqueta')">Etiqueta de Jugo</button>
+    <button id="tabAjustes" onclick="mostrarTab('ajustes')">Ajustes</button>
+  </div>
+
+  <div id="seccionRemision" class="seccion activa">
+    <label>Cliente</label>
+    <input type="text" id="cliente" placeholder="Nombre del cliente">
+
+    <table id="tabla">
+      <thead><tr><th>Producto</th><th>Unidad</th><th>Cant</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+
+    <button onclick="agregarFila()">+ Agregar producto</button>
+    <button onclick="imprimirRemision()" style="background:#2a7;color:white;border:none;">Imprimir Remision</button>
+  </div>
+
+  <div id="seccionEtiqueta" class="seccion">
+    <label>Tipo de jugo</label>
+    <select id="tipoJugo"></select>
+    <label>Dias hasta caducidad</label>
+    <input type="number" id="diasCaducidad" value="6" min="1">
+    <button onclick="imprimirEtiqueta()" style="background:#2a7;color:white;border:none;">Imprimir Etiqueta</button>
+  </div>
+
+  <div id="seccionAjustes" class="seccion">
+    <p class="nota">Sube tu logo una vez; se guarda en este celular para usarlo en las etiquetas.</p>
+    <input type="file" id="logoFile" accept="image/*" onchange="subirLogo(event)">
+    <div id="logoPreview"></div>
+    <button onclick="quitarLogo()" class="quitar" style="width:100%;">Quitar logo guardado</button>
+  </div>
+
+  <canvas id="canvasDebug" style="display:none;"></canvas>
+
+<script>
+const PRODUCTOS = ["Betabel", "Jugo-Verde", "Lima", "Limon", "Mandarina", "Naranja", "Pina", "Zanahoria"];
+const ANCHO = 384;
+const BYTES_POR_FILA = 48;
+const MIN_BYTES = 90 * BYTES_POR_FILA;
+
+const SERVICE_UUID = "0000ae30-0000-1000-8000-00805f9b34fb";
+const CONTROL_UUID = "0000ae01-0000-1000-8000-00805f9b34fb";
+const NOTIFY_UUID  = "0000ae02-0000-1000-8000-00805f9b34fb";
+const DATA_UUID    = "0000ae03-0000-1000-8000-00805f9b34fb";
+
+const CMD = { GetStatus: 0xa1, SetIntensity: 0xa2, PrintRequest: 0xa9, FlushData: 0xad, PrintComplete: 0xaa };
+
+const CRC8_TABLE = [
+  0x00,0x07,0x0e,0x09,0x1c,0x1b,0x12,0x15,0x38,0x3f,0x36,0x31,0x24,0x23,0x2a,0x2d,
+  0x70,0x77,0x7e,0x79,0x6c,0x6b,0x62,0x65,0x48,0x4f,0x46,0x41,0x54,0x53,0x5a,0x5d,
+  0xe0,0xe7,0xee,0xe9,0xfc,0xfb,0xf2,0xf5,0xd8,0xdf,0xd6,0xd1,0xc4,0xc3,0xca,0xcd,
+  0x90,0x97,0x9e,0x99,0x8c,0x8b,0x82,0x85,0xa8,0xaf,0xa6,0xa1,0xb4,0xb3,0xba,0xbd,
+  0xc7,0xc0,0xc9,0xce,0xdb,0xdc,0xd5,0xd2,0xff,0xf8,0xf1,0xf6,0xe3,0xe4,0xed,0xea,
+  0xb7,0xb0,0xb9,0xbe,0xab,0xac,0xa5,0xa2,0x8f,0x88,0x81,0x86,0x93,0x94,0x9d,0x9a,
+  0x27,0x20,0x29,0x2e,0x3b,0x3c,0x35,0x32,0x1f,0x18,0x11,0x16,0x03,0x04,0x0d,0x0a,
+  0x57,0x50,0x59,0x5e,0x4b,0x4c,0x45,0x42,0x6f,0x68,0x61,0x66,0x73,0x74,0x7d,0x7a,
+  0x89,0x8e,0x87,0x80,0x95,0x92,0x9b,0x9c,0xb1,0xb6,0xbf,0xb8,0xad,0xaa,0xa3,0xa4,
+  0xf9,0xfe,0xf7,0xf0,0xe5,0xe2,0xeb,0xec,0xc1,0xc6,0xcf,0xc8,0xdd,0xda,0xd3,0xd4,
+  0x69,0x6e,0x67,0x60,0x75,0x72,0x7b,0x7c,0x51,0x56,0x5f,0x58,0x4d,0x4a,0x43,0x44,
+  0x19,0x1e,0x17,0x10,0x05,0x02,0x0b,0x0c,0x21,0x26,0x2f,0x28,0x3d,0x3a,0x33,0x34,
+  0x4e,0x49,0x40,0x47,0x52,0x55,0x5c,0x5b,0x76,0x71,0x78,0x7f,0x6a,0x6d,0x64,0x63,
+  0x3e,0x39,0x30,0x37,0x22,0x25,0x2c,0x2b,0x06,0x01,0x08,0x0f,0x1a,0x1d,0x14,0x13,
+  0xae,0xa9,0xa0,0xa7,0xb2,0xb5,0xbc,0xbb,0x96,0x91,0x98,0x9f,0x8a,0x8d,0x84,0x83,
+  0xde,0xd9,0xd0,0xd7,0xc2,0xc5,0xcc,0xcb,0xe6,0xe1,0xe8,0xef,0xfa,0xfd,0xf4,0xf3,
+];
+function crc8(data) {
+  let crc = 0;
+  for (const byte of data) crc = CRC8_TABLE[(crc ^ byte) & 0xff];
+  return crc & 0xff;
+}
+function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function makeCommand(cmd, payload) {
+  const len = payload.length;
+  const header = new Uint8Array([0x22, 0x21, cmd, 0x00, len & 0xff, (len >> 8) & 0xff]);
+  const crc = crc8(payload);
+  const out = new Uint8Array(header.length + payload.length + 2);
+  out.set(header);
+  out.set(payload, header.length);
+  out[out.length - 2] = crc;
+  out[out.length - 1] = 0xff;
+  return out;
+}
+
+class MXW01 {
+  constructor() { this.lastNotify = null; this.printDone = false; }
+
+  async conectar() {
+    this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+    this.server = await this.device.gatt.connect();
+    const service = await this.server.getPrimaryService(SERVICE_UUID);
+    this.control = await service.getCharacteristic(CONTROL_UUID);
+    this.dataChar = await service.getCharacteristic(DATA_UUID);
+    this.notify = await service.getCharacteristic(NOTIFY_UUID);
+    await this.notify.startNotifications();
+    this.notify.addEventListener("characteristicvaluechanged", (e) => {
+      const v = new Uint8Array(e.target.value.buffer);
+      this._procesarNotificacion(v);
+    });
+  }
+
+  _procesarNotificacion(msg) {
+    if (msg[0] !== 0x22 || msg[1] !== 0x21) return;
+    const cmdId = msg[2];
+    const len = msg[4] | (msg[5] << 8);
+    const payload = msg.slice(6, 6 + len);
+    this.lastNotify = { cmdId, payload };
+    if (cmdId === CMD.PrintComplete) this.printDone = true;
+  }
+
+  async _enviarComando(cmd, payload) {
+    await this.control.writeValueWithoutResponse(makeCommand(cmd, payload));
+  }
+
+  async _esperar(cmdId, timeoutMs = 5000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (this.lastNotify && this.lastNotify.cmdId === cmdId) {
+        const p = this.lastNotify.payload;
+        this.lastNotify = null;
+        return p;
+      }
+      await delay(50);
+    }
+    throw new Error("La impresora no respondio a tiempo");
+  }
+
+  async setIntensity(v = 0x5d) {
+    await this._enviarComando(CMD.SetIntensity, Uint8Array.of(v));
+    await delay(50);
+  }
+
+  async getStatus() {
+    await this._enviarComando(CMD.GetStatus, Uint8Array.of(0));
+    return this._esperar(CMD.GetStatus);
+  }
+
+  async printRequest(lineas) {
+    const payload = new Uint8Array(4);
+    payload[0] = lineas & 0xff;
+    payload[1] = (lineas >> 8) & 0xff;
+    payload[2] = 0x30;
+    payload[3] = 0;
+    await this._enviarComando(CMD.PrintRequest, payload);
+    return this._esperar(CMD.PrintRequest);
+  }
+
+  async enviarDatos(buf) {
+    let pos = 0;
+    while (pos < buf.length) {
+      const chunk = buf.slice(pos, pos + BYTES_POR_FILA);
+      await this.dataChar.writeValueWithoutResponse(chunk);
+      pos += chunk.length;
+      await delay(15);
+    }
+  }
+
+  async flush() {
+    await this._enviarComando(CMD.FlushData, Uint8Array.of(0));
+    await delay(50);
+  }
+
+  async esperarFinImpresion(timeoutMs = 20000) {
+    this.printDone = false;
+    const start = Date.now();
+    while (!this.printDone && Date.now() - start < timeoutMs) await delay(100);
+    if (!this.printDone) throw new Error("Tiempo de espera agotado imprimiendo");
+  }
+
+  async imprimirFilas(filas) {
+    await this.setIntensity();
+    await this.getStatus();
+    const ack = await this.printRequest(filas.length);
+    if (ack[0] !== 0) throw new Error("La impresora rechazo el trabajo");
+    const buf = empacarFilas(filas);
+    await this.enviarDatos(buf);
+    await this.flush();
+    await this.esperarFinImpresion();
+  }
+}
+
+function empacarFila(filaBool) {
+  const out = new Uint8Array(BYTES_POR_FILA);
+  for (let b = 0; b < BYTES_POR_FILA; b++) {
+    let val = 0;
+    for (let bit = 0; bit < 8; bit++) {
+      if (filaBool[b * 8 + bit]) val |= (1 << bit);
+    }
+    out[b] = val;
+  }
+  return out;
+}
+
+function empacarFilas(filas) {
+  const total = Math.max(filas.length * BYTES_POR_FILA, MIN_BYTES);
+  const buf = new Uint8Array(total);
+  let pos = 0;
+  filas.forEach(f => { buf.set(empacarFila(f), pos); pos += BYTES_POR_FILA; });
+  return buf;
+}
+
+let impresora = null;
+
+async function conectar() {
+  const estado = document.getElementById("estado");
+  try {
+    estado.textContent = "Buscando impresora...";
+    estado.className = "nota";
+    impresora = new MXW01();
+    await impresora.conectar();
+    estado.textContent = "Impresora conectada";
+    estado.className = "ok";
+  } catch (e) {
+    estado.textContent = "Error al conectar: " + e.message;
+    estado.className = "err";
+  }
+}
+
+function mostrarTab(nombre) {
+  ["remision", "etiqueta", "ajustes"].forEach(n => {
+    document.getElementById("seccion" + n[0].toUpperCase() + n.slice(1)).classList.toggle("activa", n === nombre);
+    document.getElementById("tab" + n[0].toUpperCase() + n.slice(1)).classList.toggle("activo", n === nombre);
+  });
+}
+
+function agregarFila() {
+  const tbody = document.querySelector("#tabla tbody");
+  const tr = document.createElement("tr");
+
+  const tdProd = document.createElement("td");
+  const selProd = document.createElement("select");
+  PRODUCTOS.forEach(p => {
+    const opt = document.createElement("option");
+    opt.value = p; opt.textContent = p;
+    selProd.appendChild(opt);
+  });
+  tdProd.appendChild(selProd);
+
+  const tdUnidad = document.createElement("td");
+  const selUnidad = document.createElement("select");
+  ["Galon", "Litro"].forEach(u => {
+    const opt = document.createElement("option");
+    opt.value = u; opt.textContent = u;
+    selUnidad.appendChild(opt);
+  });
+  tdUnidad.appendChild(selUnidad);
+
+  const tdCant = document.createElement("td");
+  const inpCant = document.createElement("input");
+  inpCant.type = "number"; inpCant.min = "1"; inpCant.value = "1";
+  tdCant.appendChild(inpCant);
+
+  const tdQuitar = document.createElement("td");
+  const btnQuitar = document.createElement("button");
+  btnQuitar.textContent = "x"; btnQuitar.className = "quitar";
+  btnQuitar.onclick = () => tr.remove();
+  tdQuitar.appendChild(btnQuitar);
+
+  tr.appendChild(tdProd); tr.appendChild(tdUnidad); tr.appendChild(tdCant); tr.appendChild(tdQuitar);
+  tbody.appendChild(tr);
+}
+
+function nuevoLienzo(alturaMax) {
+  const c = document.createElement("canvas");
+  c.width = ANCHO; c.height = alturaMax;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "white"; ctx.fillRect(0, 0, ANCHO, alturaMax);
+  ctx.fillStyle = "black";
+  return { c, ctx };
+}
+
+function recortarLienzo(c, alturaReal) {
+  const final = document.createElement("canvas");
+  final.width = ANCHO; final.height = alturaReal;
+  final.getContext("2d").drawImage(c, 0, 0, ANCHO, alturaReal, 0, 0, ANCHO, alturaReal);
+  return final;
+}
+
+function lienzoABinario(canvas) {
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  const datos = ctx.getImageData(0, 0, w, h).data;
+  const filas = [];
+  for (let y = 0; y < h; y++) {
+    const fila = new Array(w);
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const lum = (datos[i] + datos[i + 1] + datos[i + 2]) / 3;
+      fila[x] = lum < 160;
+    }
+    filas.push(fila);
+  }
+  return filas;
+}
+
+function dibujarBloqueRemision(ctx, y, cliente, fecha, hora, filas, etiquetaCopia) {
+  ctx.textAlign = "center";
+  ctx.font = "bold 20px monospace";
+  ctx.fillText("REMISION", ANCHO / 2, y); y += 26;
+  ctx.font = "16px monospace";
+  ctx.fillText(`--- ${etiquetaCopia} ---`, ANCHO / 2, y); y += 22;
+  ctx.fillText("================================", ANCHO / 2, y); y += 26;
+
+  ctx.textAlign = "left";
+  ctx.fillText(`Cliente: ${cliente}`, 6, y); y += 22;
+  ctx.fillText(`Fecha:   ${fecha}  ${hora}`, 6, y); y += 26;
+
+  ctx.textAlign = "center";
+  ctx.fillText("--------------------------------", ANCHO / 2, y); y += 22;
+  ctx.textAlign = "left";
+  ctx.fillText("Producto", 6, y);
+  ctx.fillText("Unidad", 170, y);
+  ctx.textAlign = "right";
+  ctx.fillText("Cant", 378, y);
+  y += 6;
+  ctx.textAlign = "center";
+  ctx.fillText("--------------------------------", ANCHO / 2, y); y += 22;
+
+  filas.forEach(f => {
+    ctx.textAlign = "left";
+    ctx.fillText(f.producto, 6, y);
+    ctx.fillText(f.unidad, 170, y);
+    ctx.textAlign = "right";
+    ctx.fillText(String(f.cantidad), 378, y);
+    y += 22;
+  });
+
+  ctx.textAlign = "center";
+  ctx.fillText("--------------------------------", ANCHO / 2, y); y += 30;
+  ctx.fillText("Recibido: ____________________", ANCHO / 2, y); y += 22;
+
+  return y;
+}
+
+async function imprimirRemision() {
+  const estado = document.getElementById("estado");
+  if (!impresora) { estado.textContent = "Conecta primero la impresora."; estado.className = "err"; return; }
+
+  const cliente = document.getElementById("cliente").value.trim();
+  const filas = [...document.querySelectorAll("#tabla tbody tr")].map(tr => {
+    const [selProd, selUnidad] = tr.querySelectorAll("select");
+    const inpCant = tr.querySelector("input");
+    return { producto: selProd.value, unidad: selUnidad.value, cantidad: inpCant.value };
+  });
+
+  if (!cliente) { estado.textContent = "Falta el nombre del cliente."; estado.className = "err"; return; }
+  if (filas.length === 0) { estado.textContent = "Agrega al menos un producto."; estado.className = "err"; return; }
+
+  const ahora = new Date();
+  const fecha = ahora.toLocaleDateString("es-MX");
+  const hora = ahora.toTimeString().slice(0, 5);
+
+  const { c, ctx } = nuevoLienzo(900);
+  let y = 30;
+  y = dibujarBloqueRemision(ctx, y, cliente, fecha, hora, filas, "COPIA CLIENTE");
+  y += 20;
+  ctx.textAlign = "center";
+  ctx.font = "16px monospace";
+  ctx.fillText("- - - - - - - - - - - - - - - -", ANCHO / 2, y); y += 22;
+  ctx.fillText("(cortar aqui)", ANCHO / 2, y); y += 22;
+  ctx.fillText("- - - - - - - - - - - - - - - -", ANCHO / 2, y); y += 30;
+  y = dibujarBloqueRemision(ctx, y, cliente, fecha, hora, filas, "COPIA NEGOCIO");
+  y += 20;
+
+  const final = recortarLienzo(c, y);
+  const filasBin = lienzoABinario(final);
+
+  try {
+    estado.textContent = "Imprimiendo...";
+    estado.className = "nota";
+    await impresora.imprimirFilas(filasBin);
+    estado.textContent = "Remision impresa.";
+    estado.className = "ok";
+    document.getElementById("cliente").value = "";
+    document.querySelector("#tabla tbody").innerHTML = "";
+    agregarFila();
+  } catch (e) {
+    estado.textContent = "Error al imprimir: " + e.message;
+    estado.className = "err";
+  }
+}
+
+function cargarLogoGuardado() {
+  return new Promise(resolve => {
+    const dataUrl = localStorage.getItem("logoDataUrl");
+    if (!dataUrl) { resolve(null); return; }
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+function subirLogo(ev) {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    localStorage.setItem("logoDataUrl", reader.result);
+    mostrarPreviewLogo();
+  };
+  reader.readAsDataURL(file);
+}
+
+function quitarLogo() {
+  localStorage.removeItem("logoDataUrl");
+  mostrarPreviewLogo();
+}
+
+function mostrarPreviewLogo() {
+  const dataUrl = localStorage.getItem("logoDataUrl");
+  const div = document.getElementById("logoPreview");
+  div.innerHTML = dataUrl ? `<img src="${dataUrl}" style="max-width:120px;display:block;margin:8px 0;">` : "<p class='nota'>No hay logo guardado.</p>";
+}
+
+async function imprimirEtiqueta() {
+  const estado = document.getElementById("estado");
+  if (!impresora) { estado.textContent = "Conecta primero la impresora."; estado.className = "err"; return; }
+
+  const tipo = document.getElementById("tipoJugo").value;
+  const dias = parseInt(document.getElementById("diasCaducidad").value || "6", 10);
+
+  const ahora = new Date();
+  const caducidad = new Date(ahora.getTime() + dias * 86400000);
+  const pad2 = n => String(n).padStart(2, "0");
+  const lote = `${pad2(ahora.getDate())}${pad2(ahora.getMonth() + 1)}${pad2(ahora.getHours())}${pad2(ahora.getMinutes())}`;
+  const fechaElab = `${pad2(ahora.getDate())}/${pad2(ahora.getMonth() + 1)}/${ahora.getFullYear()}`;
+  const fechaCad = `${pad2(caducidad.getDate())}/${pad2(caducidad.getMonth() + 1)}/${caducidad.getFullYear()}`;
+
+  const qrTexto = `Jugo: ${tipo}\nLote: ${lote}\nElaboracion: ${fechaElab}\nCaducidad: ${fechaCad}`;
+  const qr = qrcode(4, "M");
+  qr.addData(qrTexto);
+  qr.make();
+  const qrTam = 220;
+  const qrImg = new Image();
+  await new Promise(resolve => {
+    qrImg.onload = resolve;
+    qrImg.src = qr.createDataURL(Math.floor(qrTam / qr.getModuleCount()), 0);
+  });
+
+  const logo = await cargarLogoGuardado();
+
+  const { c, ctx } = nuevoLienzo(700);
+  let y = 20;
+
+  if (logo) {
+    const logoAncho = 200;
+    const logoAlto = logo.height * (logoAncho / logo.width);
+    ctx.drawImage(logo, (ANCHO - logoAncho) / 2, y, logoAncho, logoAlto);
+    y += logoAlto + 14;
+  }
+
+  ctx.textAlign = "center";
+  ctx.font = "bold 20px monospace";
+  ctx.fillText("JUGO NATURAL", ANCHO / 2, y); y += 30;
+
+  ctx.textAlign = "left";
+  ctx.font = "16px monospace";
+  ctx.fillText(`${tipo}   Lote:${lote}`, 6, y); y += 24;
+  ctx.fillText(`Elab:${fechaElab}  Cad:${fechaCad}`, 6, y); y += 20;
+
+  ctx.drawImage(qrImg, (ANCHO - qrTam) / 2, y, qrTam, qrTam);
+  y += qrTam + 20;
+
+  const final = recortarLienzo(c, y);
+  const filasBin = lienzoABinario(final);
+
+  try {
+    estado.textContent = "Imprimiendo...";
+    estado.className = "nota";
+    await impresora.imprimirFilas(filasBin);
+    estado.textContent = "Etiqueta impresa.";
+    estado.className = "ok";
+  } catch (e) {
+    estado.textContent = "Error al imprimir: " + e.message;
+    estado.className = "err";
+  }
+}
+
+PRODUCTOS.forEach(p => {
+  const opt = document.createElement("option");
+  opt.value = p; opt.textContent = p;
+  document.getElementById("tipoJugo").appendChild(opt);
+});
+agregarFila();
+mostrarPreviewLogo();
+</script>
+</body>
+</html>
